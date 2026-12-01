@@ -18,7 +18,7 @@ public class InternalWorkspaceController {
     private final WorkspaceService workspaceService;
 
     /**
-     * REQ-213 워크스페이스 양식함: minutes-service가 고른 양식을 워크스페이스 사본으로 만든 뒤 기본 양식으로 정한다.
+     * REQ-220 워크스페이스 양식함: minutes-service가 고른 양식을 워크스페이스 사본으로 만든 뒤 기본 양식으로 정한다.
      * 소유자 확인은 화면에서 부르는 기본 양식 바꾸기와 같다 (소유자가 아니면 403)
      */
     @PutMapping("/internal/workspaces/{workspaceId}/default-template")
