@@ -257,7 +257,7 @@ class FolderFlowTest extends ApiTestSupport {
 
     @Test
     void 양식함_사본을_기본_양식으로_정하는_서비스_간_주소도_소유자만_된다() throws Exception {
-        // REQ-213 minutes-service가 부른다
+        // REQ-220 minutes-service가 부른다
         String path = "/internal/workspaces/" + workspaceId + "/default-template";
         mockMvc.perform(putRequest(path).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"userId\":%d,\"templateId\":9}".formatted(member)))
