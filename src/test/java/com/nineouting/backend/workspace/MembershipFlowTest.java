@@ -216,9 +216,9 @@ class MembershipFlowTest extends ApiTestSupport {
         call(member, getRequest("/api/workspaces"), null).andExpect(jsonPath("$.data.length()").value(0));
         call(owner, getRequest("/api/workspaces/" + workspaceId), null).andExpect(status().is4xxClientError());
         call(member, getRequest("/api/folders/" + project), null).andExpect(status().isNotFound());
-        // 회의·회의록은 폴더 삭제와 같은 이벤트로 meeting·minutes가 지운다
-        assertThat(outboxContains("FolderDeleted",
-                "\"workspaceId\":%d,\"folderIds\":[%d,%d]".formatted(workspaceId, defaultFolder, project))).isTrue();
+        // 회의·회의록은 폴더 삭제와 같은 이벤트로 meeting·minutes가 지운다. 워크스페이스 삭제 표시로 STT 용어도 (REQ-225)
+        assertThat(outboxContains("FolderDeleted", "\"workspaceId\":%d,\"folderIds\":[%d,%d],\"workspaceDeleted\":true"
+                .formatted(workspaceId, defaultFolder, project))).isTrue();
     }
 
     @Test

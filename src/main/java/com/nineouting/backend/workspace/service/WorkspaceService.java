@@ -153,7 +153,8 @@ public class WorkspaceService {
         emailInvitationRepository.deleteByWorkspaceId(workspaceId);
         lastWorkspaceRepository.deleteByWorkspaceId(workspaceId);
         workspaceRepository.deleteById(workspaceId);
+        // 폴더 하나를 지울 때와 구분해 meeting이 워크스페이스 STT 용어도 지우게 한다 (REQ-225)
         outboxEventWriter.append(FolderDeleted.TOPIC, workspaceId.toString(), FolderDeleted.TYPE,
-                new FolderDeleted(workspaceId, folderIds));
+                new FolderDeleted(workspaceId, folderIds, true));
     }
 }
