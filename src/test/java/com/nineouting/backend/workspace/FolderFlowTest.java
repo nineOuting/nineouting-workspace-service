@@ -184,9 +184,21 @@ class FolderFlowTest extends ApiTestSupport {
         call(member, deleteRequest("/api/folders/" + project), null).andExpect(status().isForbidden());
         call(owner, deleteRequest("/api/folders/" + project), null).andExpect(status().isOk());
 
-        call(owner, getRequest("/api/folders/" + project), null).andExpect(status().isNotFound());
+        // 삭제된 폴더 링크 (MSG-148): 지운 사람, 워크스페이스 소유자는 복구할 수 있다
+        call(owner, getRequest("/api/folders/" + project), null)
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("FOLDER_DELETED_RESTORABLE"));
+        call(workspaceOwner, getRequest("/api/folders/" + project), null)
+                .andExpect(jsonPath("$.code").value("FOLDER_DELETED_RESTORABLE"));
+        call(member, getRequest("/api/folders/" + project), null)
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("FOLDER_DELETED"));
         call(owner, getRequest("/api/workspaces/" + workspaceId + "/folders"), null)
                 .andExpect(jsonPath("$.data[*].name").value(not(hasItem("기획"))));
+        // 사이드 바는 삭제된 폴더도 목록에 남겨 둔다
+        call(member, getRequest("/api/workspaces/" + workspaceId + "/folders?includeDeleted=true"), null)
+                .andExpect(jsonPath("$.data[?(@.name == '기획')].deleted").value(hasItem(true)))
+                .andExpect(jsonPath("$.data[?(@.name == '기본 폴더')].deleted").value(hasItem(false)));
         // 영구 삭제 전에는 안의 회의·회의록을 지우지 않는다
         assertThat(outboxContains("FolderDeleted", "\"folderIds\":[" + project + "]")).isFalse();
 

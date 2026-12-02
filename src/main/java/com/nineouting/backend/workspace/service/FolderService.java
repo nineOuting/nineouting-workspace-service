@@ -6,8 +6,10 @@ import com.nineouting.backend.common.web.error.BusinessException;
 import com.nineouting.backend.common.web.error.CommonErrorCode;
 import com.nineouting.backend.workspace.domain.Folder;
 import com.nineouting.backend.workspace.domain.FolderMember;
+import com.nineouting.backend.workspace.domain.FolderRecord;
 import com.nineouting.backend.workspace.domain.FolderVisit;
 import com.nineouting.backend.workspace.domain.Workspace;
+import com.nineouting.backend.workspace.domain.WorkspaceMember;
 import com.nineouting.backend.workspace.dto.FolderDetailResponse;
 import com.nineouting.backend.workspace.dto.FolderDetailResponse.PathItem;
 import com.nineouting.backend.workspace.dto.FolderMemberResponse;
@@ -15,6 +17,7 @@ import com.nineouting.backend.workspace.dto.FolderNode;
 import com.nineouting.backend.workspace.dto.RecentFolderResponse;
 import com.nineouting.backend.workspace.error.WorkspaceErrorCode;
 import com.nineouting.backend.workspace.repository.FolderMemberRepository;
+import com.nineouting.backend.workspace.repository.FolderRecordRepository;
 import com.nineouting.backend.workspace.repository.FolderRepository;
 import com.nineouting.backend.workspace.repository.FolderVisitRepository;
 import com.nineouting.backend.workspace.repository.WorkspaceRepository;
@@ -52,6 +55,7 @@ public class FolderService {
             .thenComparing(Folder::getId);
 
     private final FolderRepository folderRepository;
+    private final FolderRecordRepository folderRecordRepository;
     private final FolderMemberRepository folderMemberRepository;
     private final FolderVisitRepository folderVisitRepository;
     private final WorkspaceRepository workspaceRepository;
@@ -65,6 +69,28 @@ public class FolderService {
      */
     @Transactional(readOnly = true)
     public List<FolderNode> list(Long workspaceId, Long userId) {
+        return list(workspaceId, userId, false);
+    }
+
+    /**
+     * includeDeleted면 쓰레기통에 있는 폴더도 만든 순서 자리에 deleted=true로 넣는다 (2026-12-02 피그마 3848:116153).
+     * 누르면 폴더 화면이 "삭제된 폴더예요"를 보여 준다. 들어갈 수 없는 폴더처럼 이름만 보이므로 멤버 누구에게나 준다
+     */
+    public List<FolderNode> list(Long workspaceId, Long userId, boolean includeDeleted) {
+        List<FolderNode> active = listActive(workspaceId, userId);
+        if (!includeDeleted) {
+            return active;
+        }
+        List<FolderNode> nodes = new ArrayList<>(active);
+        folderRecordRepository.findByWorkspaceIdAndDeletedAtIsNotNullAndParentIdIsNullOrderByDeletedAtDescIdDesc(workspaceId)
+                .forEach(folder -> nodes.add(new FolderNode(folder.getId(), folder.getName(), false,
+                        folder.getOwnerUserId(), true, List.of(), folder.getColor(), true)));
+        // 폴더 번호는 만든 순서다. 기본 폴더가 맨 위
+        nodes.sort(Comparator.comparing((FolderNode node) -> !node.isDefault()).thenComparing(FolderNode::folderId));
+        return nodes;
+    }
+
+    private List<FolderNode> listActive(Long workspaceId, Long userId) {
         folderAccess.requireMember(workspaceId, userId);
         Snapshot snapshot = folderAccess.snapshot(workspaceId);
         List<FolderNode> nodes = new ArrayList<>();
@@ -107,6 +133,7 @@ public class FolderService {
     /** REQ-038. 열 때마다 최근 방문으로 기록한다 (REQ-024, 레거시). */
     @Transactional
     public FolderDetailResponse open(Long folderId, Long userId) {
+        rejectIfTrashed(folderId, userId);
         Folder folder = folderAccess.requireAccess(folderId, userId);
         folderVisitRepository.findByUserIdAndFolderId(userId, folderId).ifPresentOrElse(
                 visit -> visit.touch(now()),
@@ -268,6 +295,25 @@ public class FolderService {
         } catch (DataIntegrityViolationException e) {
             throw new BusinessException(WorkspaceErrorCode.FOLDER_NAME_DUPLICATED);
         }
+    }
+
+    /**
+     * REQ-206 MSG-148 쓰레기통에 있는 폴더 링크: 워크스페이스 멤버에게 "삭제된 폴더예요".
+     * 지운 사람과 워크스페이스 소유자는 복구할 수 있어 [삭제 목록 보기]를 띄운다 (쓰레기통 권한과 같음)
+     */
+    private void rejectIfTrashed(Long folderId, Long userId) {
+        FolderRecord trashed = folderRecordRepository.findById(folderId)
+                .filter(FolderRecord::isTrashed)
+                .orElse(null);
+        if (trashed == null) {
+            return;
+        }
+        if (trashed.getParentId() != null) {
+            throw new BusinessException(CommonErrorCode.NOT_FOUND);
+        }
+        WorkspaceMember member = folderAccess.requireMember(trashed.getWorkspaceId(), userId);
+        boolean restorable = member.isOwner() || userId.equals(trashed.getDeletedByUserId());
+        throw new BusinessException(restorable ? WorkspaceErrorCode.FOLDER_DELETED_RESTORABLE : WorkspaceErrorCode.FOLDER_DELETED);
     }
 
     private static FolderNode node(Folder folder, boolean accessible, List<FolderNode> children) {

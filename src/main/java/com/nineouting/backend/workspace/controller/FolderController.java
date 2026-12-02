@@ -24,6 +24,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -32,10 +33,11 @@ public class FolderController {
 
     private final FolderService folderService;
 
-    /** REQ-037 */
+    /** REQ-037. includeDeleted면 쓰레기통 폴더도 deleted=true로 넣는다 (사이드 바, 2026-12-02) */
     @GetMapping("/api/workspaces/{workspaceId}/folders")
-    public ApiResponse<List<FolderNode>> list(@CurrentUser AuthenticatedUser user, @PathVariable Long workspaceId) {
-        return ApiResponse.ok(folderService.list(workspaceId, user.userId()));
+    public ApiResponse<List<FolderNode>> list(@CurrentUser AuthenticatedUser user, @PathVariable Long workspaceId,
+                                              @RequestParam(defaultValue = "false") boolean includeDeleted) {
+        return ApiResponse.ok(folderService.list(workspaceId, user.userId(), includeDeleted));
     }
 
     /** REQ-039~040, 046~047 */
