@@ -34,7 +34,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * 워크스페이스 생성·목록·전환 (REQ-028~031, 044).
+ * 워크스페이스 생성·목록·전환·설정 (REQ-028~031, 044, 163).
  */
 @Service
 @RequiredArgsConstructor
@@ -51,6 +51,7 @@ public class WorkspaceService {
     private final JoinRequestRepository joinRequestRepository;
     private final EmailInvitationRepository emailInvitationRepository;
     private final FolderAccess folderAccess;
+    private final AccessibleFolderCache accessibleFolderCache;
     private final OutboxEventWriter outboxEventWriter;
     private final Clock clock;
 
@@ -87,8 +88,33 @@ public class WorkspaceService {
         WorkspaceMember member = folderAccess.requireMember(workspaceId, userId);
         Workspace workspace = workspaceRepository.findById(workspaceId)
                 .orElseThrow(() -> new BusinessException(CommonErrorCode.NOT_FOUND));
-        return new WorkspaceDetailResponse(workspace.getId(), workspace.getName(), member.getRole(),
-                workspaceMemberRepository.countByWorkspaceId(workspaceId));
+        return new WorkspaceDetailResponse(workspace.getId(), workspace.getName(), workspace.getDescription(), member.getRole(),
+                workspaceMemberRepository.countByWorkspaceId(workspaceId), workspace.getDefaultTemplateId(),
+                workspace.isFolderAccessConfigured());
+    }
+
+    /** REQ-163. 소유자만. 다른 서비스는 이름을 저장하지 않고 그때그때 조회하므로 알릴 이벤트가 없다 */
+    @Transactional
+    public WorkspaceDetailResponse update(Long workspaceId, Long userId, String name, String description) {
+        WorkspaceMember member = folderAccess.requireWorkspaceOwner(workspaceId, userId);
+        Workspace workspace = workspaceRepository.findById(workspaceId)
+                .orElseThrow(() -> new BusinessException(CommonErrorCode.NOT_FOUND));
+        workspace.update(name, description);
+        return new WorkspaceDetailResponse(workspace.getId(), workspace.getName(), workspace.getDescription(), member.getRole(),
+                workspaceMemberRepository.countByWorkspaceId(workspaceId), workspace.getDefaultTemplateId(),
+                workspace.isFolderAccessConfigured());
+    }
+
+    /** REQ-199 회의록 기본 양식. 소유자만. 양식이 있는지는 화면이 고른 목록에서 확인한다 */
+    @Transactional
+    public WorkspaceDetailResponse changeDefaultTemplate(Long workspaceId, Long userId, Long templateId) {
+        WorkspaceMember member = folderAccess.requireWorkspaceOwner(workspaceId, userId);
+        Workspace workspace = workspaceRepository.findById(workspaceId)
+                .orElseThrow(() -> new BusinessException(CommonErrorCode.NOT_FOUND));
+        workspace.changeDefaultTemplate(templateId);
+        return new WorkspaceDetailResponse(workspace.getId(), workspace.getName(), workspace.getDescription(), member.getRole(),
+                workspaceMemberRepository.countByWorkspaceId(workspaceId), workspace.getDefaultTemplateId(),
+                workspace.isFolderAccessConfigured());
     }
 
     @Transactional
@@ -120,13 +146,15 @@ public class WorkspaceService {
         folderMemberRepository.deleteByFolderIdIn(folderIds);
         folderVisitRepository.deleteByFolderIdIn(folderIds);
         folderRecordRepository.deleteAllInWorkspace(workspaceId);
+        accessibleFolderCache.changed();  // 일괄 수정은 엔티티 리스너를 거치지 않는다
         workspaceMemberRepository.deleteByWorkspaceId(workspaceId);
         inviteLinkRepository.deleteByWorkspaceId(workspaceId);
         joinRequestRepository.deleteByWorkspaceId(workspaceId);
         emailInvitationRepository.deleteByWorkspaceId(workspaceId);
         lastWorkspaceRepository.deleteByWorkspaceId(workspaceId);
         workspaceRepository.deleteById(workspaceId);
+        // 폴더 하나를 지울 때와 구분해 meeting이 워크스페이스 STT 용어도 지우게 한다 (REQ-225)
         outboxEventWriter.append(FolderDeleted.TOPIC, workspaceId.toString(), FolderDeleted.TYPE,
-                new FolderDeleted(workspaceId, folderIds));
+                new FolderDeleted(workspaceId, folderIds, true));
     }
 }

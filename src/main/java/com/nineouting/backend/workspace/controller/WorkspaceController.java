@@ -3,6 +3,7 @@ package com.nineouting.backend.workspace.controller;
 import com.nineouting.backend.common.security.jwt.AuthenticatedUser;
 import com.nineouting.backend.common.security.web.CurrentUser;
 import com.nineouting.backend.common.web.response.ApiResponse;
+import com.nineouting.backend.workspace.dto.DefaultTemplateRequest;
 import com.nineouting.backend.workspace.dto.CreateWorkspaceRequest;
 import com.nineouting.backend.workspace.dto.EmailInvitationResponse;
 import com.nineouting.backend.workspace.dto.EmailInviteRequest;
@@ -10,8 +11,11 @@ import com.nineouting.backend.workspace.dto.FolderAccessRequest;
 import com.nineouting.backend.workspace.dto.InviteLinkResponse;
 import com.nineouting.backend.workspace.dto.JoinRequestResponse;
 import com.nineouting.backend.workspace.dto.MemberResponse;
+import com.nineouting.backend.workspace.dto.PendingInvitationResponse;
+import com.nineouting.backend.workspace.dto.UpdateWorkspaceRequest;
 import com.nineouting.backend.workspace.dto.UserIdRequest;
 import com.nineouting.backend.workspace.dto.WorkspaceDetailResponse;
+import com.nineouting.backend.workspace.dto.OwnershipResponse;
 import com.nineouting.backend.workspace.dto.WorkspaceResponse;
 import com.nineouting.backend.workspace.service.EmailInvitationService;
 import com.nineouting.backend.workspace.service.MembershipService;
@@ -23,6 +27,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -40,6 +45,19 @@ public class WorkspaceController {
     private final EmailInvitationService emailInvitationService;
 
     /** REQ-031 */
+    /** REQ-207 탈퇴 전 확인: 내가 소유한 워크스페이스와 폴더 */
+    @GetMapping("/ownership/me")
+    public ApiResponse<OwnershipResponse> myOwnership(@CurrentUser AuthenticatedUser user) {
+        return ApiResponse.ok(membershipService.ownership(user.userId()));
+    }
+
+    /** REQ-207 탈퇴: 모든 워크스페이스에서 나간다. 소유한 것이 있으면 409 */
+    @DeleteMapping("/memberships/me")
+    public ApiResponse<Void> leaveAll(@CurrentUser AuthenticatedUser user) {
+        membershipService.leaveAll(user.userId());
+        return ApiResponse.ok();
+    }
+
     @PostMapping
     public ResponseEntity<ApiResponse<WorkspaceResponse>> create(@CurrentUser AuthenticatedUser user,
                                                                  @Valid @RequestBody CreateWorkspaceRequest request) {
@@ -66,6 +84,21 @@ public class WorkspaceController {
         return ApiResponse.ok(workspaceService.get(workspaceId, user.userId()));
     }
 
+    /** REQ-163 이름, 설명 수정. 소유자만 */
+    @PatchMapping("/{workspaceId}")
+    public ApiResponse<WorkspaceDetailResponse> update(@CurrentUser AuthenticatedUser user, @PathVariable Long workspaceId,
+                                                       @Valid @RequestBody UpdateWorkspaceRequest request) {
+        return ApiResponse.ok(workspaceService.update(workspaceId, user.userId(), request.name(), request.description()));
+    }
+
+    /** REQ-199 회의록 기본 양식. 소유자만. templateId가 null이면 서비스 기본 양식 */
+    @PutMapping("/{workspaceId}/default-template")
+    public ApiResponse<WorkspaceDetailResponse> changeDefaultTemplate(@CurrentUser AuthenticatedUser user,
+                                                                      @PathVariable Long workspaceId,
+                                                                      @RequestBody DefaultTemplateRequest request) {
+        return ApiResponse.ok(workspaceService.changeDefaultTemplate(workspaceId, user.userId(), request.templateId()));
+    }
+
     /** REQ-030 */
     @PutMapping("/{workspaceId}/last-visited")
     public ApiResponse<Void> markLastVisited(@CurrentUser AuthenticatedUser user, @PathVariable Long workspaceId) {
@@ -81,6 +114,29 @@ public class WorkspaceController {
                                                                               @Valid @RequestBody EmailInviteRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(ApiResponse.ok(emailInvitationService.invite(workspaceId, user.userId(), request.email())));
+    }
+
+    /** REQ-164 초대 대기 목록. 소유자만 */
+    @GetMapping("/{workspaceId}/invitations")
+    public ApiResponse<List<PendingInvitationResponse>> pendingInvitations(@CurrentUser AuthenticatedUser user,
+                                                                           @PathVariable Long workspaceId) {
+        return ApiResponse.ok(emailInvitationService.pending(workspaceId, user.userId()));
+    }
+
+    /** REQ-164 [다시 보내기] */
+    @PostMapping("/{workspaceId}/invitations/{invitationId}/resend")
+    public ApiResponse<EmailInvitationResponse> resendInvitation(@CurrentUser AuthenticatedUser user,
+                                                                 @PathVariable Long workspaceId,
+                                                                 @PathVariable Long invitationId) {
+        return ApiResponse.ok(emailInvitationService.resend(workspaceId, user.userId(), invitationId));
+    }
+
+    /** REQ-164 [취소] */
+    @DeleteMapping("/{workspaceId}/invitations/{invitationId}")
+    public ApiResponse<Void> cancelInvitation(@CurrentUser AuthenticatedUser user, @PathVariable Long workspaceId,
+                                              @PathVariable Long invitationId) {
+        emailInvitationService.cancel(workspaceId, user.userId(), invitationId);
+        return ApiResponse.ok();
     }
 
     @PostMapping("/{workspaceId}/invite-link")

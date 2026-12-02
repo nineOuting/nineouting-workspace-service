@@ -8,11 +8,14 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.jayway.jsonpath.JsonPath;
+
 import com.nineouting.backend.workspace.service.TrashService;
 import java.time.Duration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 
 class FolderFlowTest extends ApiTestSupport {
 
@@ -57,13 +60,20 @@ class FolderFlowTest extends ApiTestSupport {
     }
 
     @Test
-    void 초대받지_않으면_소유자도_폴더에_들어갈_수_없다() throws Exception {
+    void 워크스페이스_소유자는_초대받지_않아도_모든_폴더에_들어가고_나갈_수_없다() throws Exception {
         Long project = createFolder(workspaceId, owner, "기획", null);
 
         call(member, getRequest("/api/folders/" + project), null).andExpect(status().isForbidden());
-        call(workspaceOwner, getRequest("/api/folders/" + project), null).andExpect(status().isForbidden());
+        // 들어갈 수 없는 폴더도 목록에는 보이고 accessible=false (2026-11-24 QA)
+        call(member, getRequest("/api/workspaces/" + workspaceId + "/folders"), null)
+                .andExpect(jsonPath("$.data[?(@.folderId == " + project + ")].accessible").value(false));
+        call(workspaceOwner, getRequest("/api/folders/" + project), null).andExpect(status().isOk());
         call(workspaceOwner, getRequest("/api/workspaces/" + workspaceId + "/folders"), null)
-                .andExpect(jsonPath("$.data.length()").value(1));
+                .andExpect(jsonPath("$.data.length()").value(2));
+        call(owner, getRequest("/api/folders/" + project + "/members"), null)
+                .andExpect(jsonPath("$.data[?(@.userId == " + workspaceOwner + ")].inherited").value(true));
+        call(workspaceOwner, deleteRequest("/api/folders/" + project + "/members/me"), null)
+                .andExpect(jsonPath("$.code").value("ALL_FOLDER_ACCESS_UNLEAVABLE"));
 
         inviteToFolder(project, workspaceOwner, member);
         call(member, getRequest("/api/folders/" + project), null).andExpect(status().isOk());
@@ -78,8 +88,13 @@ class FolderFlowTest extends ApiTestSupport {
                 .andExpect(jsonPath("$.data[?(@.userId == " + member + ")].folderAccess").value("INVITED"));
         call(member, getRequest("/api/folders/" + project), null).andExpect(status().isForbidden());
         call(owner, putRequest(path), "{\"folderAccess\":\"ALL\"}").andExpect(status().isForbidden());
+        // REQ-198 워크스페이스 시작하기의 폴더 권한 정하기
+        call(workspaceOwner, getRequest("/api/workspaces/" + workspaceId), null)
+                .andExpect(jsonPath("$.data.folderAccessConfigured").value(false));
 
         call(workspaceOwner, putRequest(path), "{\"folderAccess\":\"ALL\"}").andExpect(status().isOk());
+        call(workspaceOwner, getRequest("/api/workspaces/" + workspaceId), null)
+                .andExpect(jsonPath("$.data.folderAccessConfigured").value(true));
         call(member, getRequest("/api/folders/" + project), null).andExpect(status().isOk());
         call(owner, getRequest("/api/folders/" + project + "/members"), null)
                 .andExpect(jsonPath("$.data[?(@.userId == " + member + ")].inherited").value(true));
@@ -105,13 +120,16 @@ class FolderFlowTest extends ApiTestSupport {
 
 
     @Test
-    void 초대와_내보내기는_워크스페이스_소유자만_같은_워크스페이스_멤버에게만_할_수_있다() throws Exception {
+    void 초대와_내보내기는_폴더_소유자와_워크스페이스_소유자가_같은_워크스페이스_멤버에게만_할_수_있다() throws Exception {
         Long project = createFolder(workspaceId, owner, "기획", null);
+        Long other = newUser();
+        join(workspaceId, workspaceOwner, other);
 
-        // 폴더 소유자라도 워크스페이스 소유자가 아니면 초대·내보내기를 할 수 없다 (2026-10-26 결정)
-        call(owner, post("/api/folders/" + project + "/members"), "{\"userId\":%d}".formatted(member))
-                .andExpect(status().isForbidden());
-        call(member, post("/api/folders/" + project + "/members"), "{\"userId\":%d}".formatted(workspaceOwner))
+        // 2026-11-16 결정: 폴더 소유자도 초대·내보내기를 한다
+        inviteToFolder(project, owner, other);
+        call(owner, deleteRequest("/api/folders/" + project + "/members/" + other), null)
+                .andExpect(status().isOk());
+        call(member, post("/api/folders/" + project + "/members"), "{\"userId\":%d}".formatted(other))
                 .andExpect(status().isForbidden());
         call(workspaceOwner, post("/api/folders/" + project + "/members"), "{\"userId\":%d}".formatted(newUser()))
                 .andExpect(jsonPath("$.code").value("INVALID_INPUT"));
@@ -119,7 +137,7 @@ class FolderFlowTest extends ApiTestSupport {
         call(workspaceOwner, post("/api/folders/" + project + "/members"), "{\"userId\":%d}".formatted(member))
                 .andExpect(jsonPath("$.code").value("ALREADY_FOLDER_MEMBER"));
 
-        call(owner, deleteRequest("/api/folders/" + project + "/members/" + member), null)
+        call(other, deleteRequest("/api/folders/" + project + "/members/" + member), null)
                 .andExpect(status().isForbidden());
         call(workspaceOwner, deleteRequest("/api/folders/" + project + "/members/" + member), null)
                 .andExpect(status().isOk());
@@ -141,7 +159,7 @@ class FolderFlowTest extends ApiTestSupport {
         call(workspaceOwner, putRequest("/api/workspaces/" + workspaceId + "/members/" + member + "/folder-access"),
                 "{\"folderAccess\":\"ALL\"}");
         call(member, deleteRequest("/api/folders/" + project + "/members/me"), null)
-                .andExpect(jsonPath("$.code").value("NOT_FOLDER_MEMBER"));
+                .andExpect(jsonPath("$.code").value("ALL_FOLDER_ACCESS_UNLEAVABLE"));
     }
 
     @Test
@@ -167,7 +185,7 @@ class FolderFlowTest extends ApiTestSupport {
         call(owner, deleteRequest("/api/folders/" + project), null).andExpect(status().isOk());
 
         call(owner, getRequest("/api/folders/" + project), null).andExpect(status().isNotFound());
-        call(member, getRequest("/api/workspaces/" + workspaceId + "/folders"), null)
+        call(owner, getRequest("/api/workspaces/" + workspaceId + "/folders"), null)
                 .andExpect(jsonPath("$.data[*].name").value(not(hasItem("기획"))));
         // 영구 삭제 전에는 안의 회의·회의록을 지우지 않는다
         assertThat(outboxContains("FolderDeleted", "\"folderIds\":[" + project + "]")).isFalse();
@@ -190,6 +208,84 @@ class FolderFlowTest extends ApiTestSupport {
         call(member, getRequest("/api/folders/" + project), null).andExpect(status().isOk());
         call(owner, getRequest("/api/workspaces/" + workspaceId + "/trash"), null)
                 .andExpect(jsonPath("$.data.length()").value(0));
+    }
+
+    @Test
+    void 이름은_폴더_소유자와_워크스페이스_소유자가_바꾸고_워크스페이스_소유자는_남이_만든_폴더도_지운다() throws Exception {
+        // 2026-11-25 (피그마 04 프로젝트 코멘트): 이름, 색, 삭제는 프로젝트 소유자와 워크스페이스 소유자
+        Long project = createFolder(workspaceId, owner, "기획", null);
+
+        call(member, patchRequest("/api/folders/" + project), "{\"name\":\"멤버\"}").andExpect(status().isForbidden());
+        call(owner, patchRequest("/api/folders/" + project), "{\"name\":\"기획 1\"}")
+                .andExpect(jsonPath("$.data.name").value("기획 1"));
+        call(workspaceOwner, patchRequest("/api/folders/" + project), "{\"name\":\"기획 2\"}")
+                .andExpect(jsonPath("$.data.name").value("기획 2"));
+
+        call(workspaceOwner, deleteRequest("/api/folders/" + project), null).andExpect(status().isOk());
+        call(owner, getRequest("/api/folders/" + project), null).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void 프로젝트_색은_만들_때_정해지고_소유자가_바꾼다() throws Exception {
+        // REQ-202
+        Long first = createFolder(workspaceId, owner, "첫째", null);
+        Long second = createFolder(workspaceId, owner, "둘째", null);
+        int firstColor = JsonPath.read(call(owner, getRequest("/api/folders/" + first), null)
+                .andReturn().getResponse().getContentAsString(), "$.data.color");
+        call(owner, getRequest("/api/folders/" + second), null).andExpect(jsonPath("$.data.color").value((firstColor + 1) % 8));
+
+        String path = "/api/folders/" + first + "/color";
+        call(member, putRequest(path), "{\"color\":5}").andExpect(status().isForbidden());
+        call(owner, putRequest(path), "{\"color\":8}").andExpect(status().isBadRequest());
+        call(owner, putRequest(path), "{\"color\":5}").andExpect(jsonPath("$.data.color").value(5));
+        call(workspaceOwner, putRequest(path), "{\"color\":3}").andExpect(status().isOk());
+        call(owner, getRequest("/api/workspaces/" + workspaceId + "/folders"), null)
+                .andExpect(jsonPath("$.data[?(@.folderId == " + first + ")].color", hasItem(3)));
+    }
+
+    @Test
+    void 회의록_기본_양식은_워크스페이스_소유자만_정한다() throws Exception {
+        // REQ-199
+        String path = "/api/workspaces/" + workspaceId + "/default-template";
+        call(owner, putRequest(path), "{\"templateId\":7}").andExpect(status().isForbidden());
+        call(workspaceOwner, putRequest(path), "{\"templateId\":7}").andExpect(jsonPath("$.data.defaultTemplateId").value(7));
+        call(member, getRequest("/api/workspaces/" + workspaceId), null).andExpect(jsonPath("$.data.defaultTemplateId").value(7));
+        call(workspaceOwner, putRequest(path), "{\"templateId\":null}").andExpect(status().isOk());
+        call(member, getRequest("/api/workspaces/" + workspaceId), null)
+                .andExpect(jsonPath("$.data.defaultTemplateId").doesNotExist());
+    }
+
+    @Test
+    void 양식함_사본을_기본_양식으로_정하는_서비스_간_주소도_소유자만_된다() throws Exception {
+        // REQ-220 minutes-service가 부른다
+        String path = "/internal/workspaces/" + workspaceId + "/default-template";
+        mockMvc.perform(putRequest(path).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userId\":%d,\"templateId\":9}".formatted(member)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(putRequest(path).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userId\":%d,\"templateId\":9}".formatted(workspaceOwner)))
+                .andExpect(status().isOk());
+        call(member, getRequest("/api/workspaces/" + workspaceId), null).andExpect(jsonPath("$.data.defaultTemplateId").value(9));
+    }
+
+    @Test
+    void 쓰레기통에_있는_폴더도_떠난_멤버의_기록을_지우고_소유권을_넘긴다() throws Exception {
+        // 2026-11-17: 복구했을 때 워크스페이스에 없는 사람이 멤버나 소유자로 남지 않게
+        Long project = createFolder(workspaceId, owner, "기획", null);
+        call(owner, post("/api/folders/" + project + "/members"), "{\"userId\":%d}".formatted(member)).andExpect(status().isOk());
+        call(owner, deleteRequest("/api/folders/" + project), null).andExpect(status().isOk());
+
+        call(workspaceOwner, deleteRequest("/api/workspaces/" + workspaceId + "/members/" + owner), null).andExpect(status().isOk());
+        call(member, deleteRequest("/api/workspaces/" + workspaceId + "/members/me"), null).andExpect(status().isOk());
+        call(workspaceOwner, post("/api/workspaces/" + workspaceId + "/trash/folders/" + project + "/restore"), null)
+                .andExpect(status().isOk());
+
+        // owner가 내보내질 때 먼저 초대된 member에게, member가 나갈 때 남은 멤버가 없어 워크스페이스 소유자에게 넘어간다
+        call(workspaceOwner, getRequest("/api/folders/" + project), null)
+                .andExpect(jsonPath("$.data.ownerUserId").value(workspaceOwner));
+        call(workspaceOwner, getRequest("/api/folders/" + project + "/members"), null)
+                .andExpect(jsonPath("$.data[?(@.userId == " + owner + ")]").isEmpty())
+                .andExpect(jsonPath("$.data[?(@.userId == " + member + ")]").isEmpty());
     }
 
     @Test
@@ -253,13 +349,44 @@ class FolderFlowTest extends ApiTestSupport {
         inviteToFolder(project, workspaceOwner, member);
 
         mockMvc.perform(getRequest("/internal/folders/" + project + "/access").param("userId", member.toString()))
-                .andExpect(jsonPath("$.data.allowed").value(true));
+                .andExpect(jsonPath("$.data.allowed").value(true))
+                .andExpect(jsonPath("$.data.owner").value(false));
         mockMvc.perform(getRequest("/internal/folders/" + project + "/access").param("userId", workspaceOwner.toString()))
-                .andExpect(jsonPath("$.data.allowed").value(false));
+                .andExpect(jsonPath("$.data.allowed").value(true))
+                .andExpect(jsonPath("$.data.owner").value(false));
+        // REQ-160 폴더 소유자. 소유자가 없는 기본 폴더는 워크스페이스 소유자
+        mockMvc.perform(getRequest("/internal/folders/" + project + "/access").param("userId", owner.toString()))
+                .andExpect(jsonPath("$.data.owner").value(true));
+        Long defaultFolder = defaultFolder(workspaceId, member);
+        mockMvc.perform(getRequest("/internal/folders/" + defaultFolder + "/access").param("userId", workspaceOwner.toString()))
+                .andExpect(jsonPath("$.data.owner").value(true));
+        mockMvc.perform(getRequest("/internal/folders/" + defaultFolder + "/access").param("userId", member.toString()))
+                .andExpect(jsonPath("$.data.owner").value(false));
         mockMvc.perform(getRequest("/internal/folders/" + project + "/members"))
-                .andExpect(jsonPath("$.data", containsInAnyOrder(owner.intValue(), member.intValue())));
+                .andExpect(jsonPath("$.data", containsInAnyOrder(owner.intValue(), member.intValue(),
+                        workspaceOwner.intValue())));
         mockMvc.perform(getRequest("/internal/users/" + member + "/folders"))
                 .andExpect(jsonPath("$.data.length()").value(2))
                 .andExpect(jsonPath("$.data[0].workspaceName").value("팀 워크스페이스"));
+    }
+
+    @Test
+    void 들어갈_수_있는_폴더는_캐시하고_권한이_바뀌면_새로_읽는다() throws Exception {
+        mockMvc.perform(getRequest("/internal/users/" + member + "/folders"))
+                .andExpect(jsonPath("$.data.length()").value(1));
+        // 캐시에서 읽어도 같다
+        mockMvc.perform(getRequest("/internal/users/" + member + "/folders"))
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].workspaceName").value("팀 워크스페이스"));
+
+        Long project = createFolder(workspaceId, owner, "기획", null);
+        inviteToFolder(project, workspaceOwner, member);
+        mockMvc.perform(getRequest("/internal/users/" + member + "/folders"))
+                .andExpect(jsonPath("$.data.length()").value(2));
+
+        call(workspaceOwner, deleteRequest("/api/folders/" + project + "/members/" + member), null)
+                .andExpect(status().isOk());
+        mockMvc.perform(getRequest("/internal/users/" + member + "/folders"))
+                .andExpect(jsonPath("$.data.length()").value(1));
     }
 }

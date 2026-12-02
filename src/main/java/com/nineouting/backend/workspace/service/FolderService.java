@@ -42,6 +42,8 @@ import org.springframework.transaction.annotation.Transactional;
 public class FolderService {
 
     private static final int RECENT_FOLDER_LIMIT = 10;
+    /** REQ-202 프로젝트 색 가짓수 */
+    private static final int FOLDER_COLORS = 8;
     /** 접근 권한을 잃은 폴더를 걸러내고도 10개를 채울 수 있게 넉넉히 읽는다. */
     private static final int RECENT_VISIT_READ = 30;
     private static final Comparator<Folder> FOLDER_ORDER = Comparator
@@ -57,7 +59,10 @@ public class FolderService {
     private final UserClient userClient;
     private final Clock clock;
 
-    /** REQ-037. 들어갈 수 있는 폴더만, 기본 폴더가 맨 위. 하위 폴더에만 초대됐으면 상위 폴더는 이름만 보인다. */
+    /**
+     * REQ-037. 워크스페이스의 모든 폴더, 기본 폴더가 맨 위. 들어갈 수 없는 폴더도 보이고 accessible=false다
+     * (2026-11-24 QA: 권한 없는 폴더도 목록에 보이고, 누르면 "이 폴더는 볼 수 없어요" 안내). 하위 폴더는 들어갈 수 있는 것만.
+     */
     @Transactional(readOnly = true)
     public List<FolderNode> list(Long workspaceId, Long userId) {
         folderAccess.requireMember(workspaceId, userId);
@@ -70,10 +75,7 @@ public class FolderService {
                     .sorted(FOLDER_ORDER)
                     .map(child -> node(child, true, List.of()))
                     .toList();
-            boolean accessible = snapshot.canAccess(top, userId);
-            if (accessible || !children.isEmpty()) {
-                nodes.add(node(top, accessible, children));
-            }
+            nodes.add(node(top, snapshot.canAccess(top, userId), children));
         }
         return nodes;
     }
@@ -88,7 +90,17 @@ public class FolderService {
         if (parentId != null) {
             throw new BusinessException(WorkspaceErrorCode.FOLDER_DEPTH_EXCEEDED);
         }
-        Folder folder = saveWithUniqueName(Folder.create(workspaceId, null, name, userId));
+        // REQ-202 새 폴더 색은 워크스페이스 폴더 수대로 돌려 가며 정한다
+        int color = (int) (folderRepository.countByWorkspaceId(workspaceId) % FOLDER_COLORS);
+        Folder folder = saveWithUniqueName(Folder.create(workspaceId, null, name, userId, color));
+        return node(folder, true, List.of());
+    }
+
+    /** REQ-202 프로젝트 색 바꾸기. 프로젝트 소유자와 워크스페이스 소유자 */
+    @Transactional
+    public FolderNode changeColor(Long folderId, Long userId, int color) {
+        Folder folder = folderAccess.requireOwnerOrWorkspaceOwner(folderId, userId);
+        folder.changeColor(color);
         return node(folder, true, List.of());
     }
 
@@ -107,17 +119,21 @@ public class FolderService {
         }
         path.add(new PathItem(folder.getId(), folder.getName(), true));
         return new FolderDetailResponse(folder.getId(), folder.getWorkspaceId(), folder.getParentId(), folder.getName(),
-                folder.isDefaultFolder(), folder.getOwnerUserId(), folder.isOwnedBy(userId), path);
+                folder.isDefaultFolder(), folder.getOwnerUserId(), folder.isOwnedBy(userId), path, folder.getColor());
     }
 
-    /** 소유자만. 기본 폴더는 소유자가 없어 소유자가 바꾼다 (REQ-044). */
+    /**
+     * 폴더 소유자나 워크스페이스 소유자 (2026-11-16 결정). 기본 폴더는 소유자가 없어 워크스페이스 소유자가 바꾼다 (REQ-044).
+     */
     @Transactional
     public FolderNode rename(Long folderId, Long userId, String name) {
         Folder folder = folderAccess.requireFolder(folderId);
+        // 2026-11-25 (피그마 04 프로젝트 코멘트, 사용자 결정): 이름도 색, 삭제처럼 프로젝트 소유자와 워크스페이스 소유자.
+        // 소유자가 없는 기본 폴더는 워크스페이스 소유자
         if (folder.isDefaultFolder()) {
             folderAccess.requireWorkspaceOwner(folder.getWorkspaceId(), userId);
         } else {
-            folderAccess.requireOwner(folderId, userId);
+            folderAccess.requireOwnerOrWorkspaceOwner(folderId, userId);
         }
         folder.rename(name);
         saveWithUniqueName(folder);
@@ -125,7 +141,7 @@ public class FolderService {
     }
 
     /**
-     * REQ-058. 소유자만. 바로 지우지 않고 쓰레기통으로 옮긴다 (REQ-143, 2026-10-28). 예전 하위 폴더도 함께.
+     * REQ-058. 폴더 소유자나 워크스페이스 소유자 (2026-11-16 결정). 바로 지우지 않고 쓰레기통으로 옮긴다 (REQ-143, 2026-10-28). 예전 하위 폴더도 함께.
      * 안의 회의·회의록은 폴더 권한 확인에서 막혀 보이지 않고, 영구 삭제할 때 지운다 ({@link TrashService}).
      */
     @Transactional
@@ -134,7 +150,7 @@ public class FolderService {
         if (folder.isDefaultFolder()) {
             throw new BusinessException(WorkspaceErrorCode.DEFAULT_FOLDER_UNDELETABLE);
         }
-        folderAccess.requireOwner(folderId, userId);
+        folderAccess.requireOwnerOrWorkspaceOwner(folderId, userId);
         List<Folder> targets = new ArrayList<>(folderRepository.findByParentId(folderId));
         targets.add(folder);
         LocalDateTime now = now();
@@ -142,7 +158,8 @@ public class FolderService {
     }
 
     /** REQ-041. 들어갈 수 있는 사람 전체. 상위 폴더 멤버라서 들어오는 사람은 inherited. */
-    @Transactional(readOnly = true)
+    // 트랜잭션을 두지 않는다. 조회마다 연결을 잡았다 바로 돌려줘서, 다른 서비스를 기다리는 동안 연결을 쥐지 않는다
+    // (NOT_SUPPORTED는 첫 조회의 연결을 메서드 끝까지 쥔다. 2026-11-26 부하 시험, RemoteCallConnectionTest)
     public List<FolderMemberResponse> members(Long folderId, Long userId) {
         Folder folder = folderAccess.requireAccess(folderId, userId);
         Snapshot snapshot = folderAccess.snapshot(folder.getWorkspaceId());
@@ -165,11 +182,10 @@ public class FolderService {
         }).toList();
     }
 
-    /** REQ-041. 워크스페이스 소유자만 (2026-10-26 결정), 같은 워크스페이스 멤버만 초대할 수 있다. */
+    /** REQ-041. 폴더 소유자나 워크스페이스 소유자 (2026-11-16 결정), 같은 워크스페이스 멤버만 초대할 수 있다. */
     @Transactional
     public void invite(Long folderId, Long ownerUserId, Long targetUserId) {
-        Folder folder = folderAccess.requireFolder(folderId);
-        folderAccess.requireWorkspaceOwner(folder.getWorkspaceId(), ownerUserId);
+        Folder folder = folderAccess.requireOwnerOrWorkspaceOwner(folderId, ownerUserId);
         if (!folderAccess.snapshot(folder.getWorkspaceId()).workspaceMembers().contains(targetUserId)) {
             throw new BusinessException(CommonErrorCode.INVALID_INPUT, "같은 워크스페이스 멤버만 초대할 수 있습니다");
         }
@@ -179,11 +195,13 @@ public class FolderService {
         folderMemberRepository.save(new FolderMember(folderId, targetUserId, now()));
     }
 
-    /** REQ-042. 워크스페이스 소유자만 (2026-10-26 결정). "모든 폴더" 권한으로 들어오는 사람은 여기서 내보낼 수 없다. */
+    /**
+     * REQ-042. 폴더 소유자나 워크스페이스 소유자 (2026-11-16 결정).
+     * "모든 폴더" 권한이나 워크스페이스 소유자라서 들어오는 사람은 여기서 내보낼 수 없다.
+     */
     @Transactional
     public void removeMember(Long folderId, Long ownerUserId, Long targetUserId) {
-        Folder folder = folderAccess.requireFolder(folderId);
-        folderAccess.requireWorkspaceOwner(folder.getWorkspaceId(), ownerUserId);
+        folderAccess.requireOwnerOrWorkspaceOwner(folderId, ownerUserId);
         FolderMember member = folderMemberRepository.findByFolderIdAndUserId(folderId, targetUserId)
                 .orElseThrow(() -> new BusinessException(WorkspaceErrorCode.NOT_FOLDER_MEMBER));
         folderMemberRepository.delete(member);
@@ -191,13 +209,16 @@ public class FolderService {
 
     /**
      * REQ-139. 초대받아 들어온 폴더에서 나간다. 폴더 소유자는 먼저 양도해야 한다 (REQ-043, MSG-045).
-     * 기본 폴더와, 폴더 접근 권한이 "모든 폴더"라서 들어오는 폴더는 나갈 수 없다.
+     * 기본 폴더와, 워크스페이스 소유자이거나 폴더 접근 권한이 "모든 폴더"라서 들어오는 폴더는 나갈 수 없다.
      */
     @Transactional
     public void leave(Long folderId, Long userId) {
         Folder folder = folderAccess.requireAccess(folderId, userId);
         if (folder.isDefaultFolder()) {
             throw new BusinessException(WorkspaceErrorCode.DEFAULT_FOLDER_UNLEAVABLE);
+        }
+        if (folderAccess.snapshot(folder.getWorkspaceId()).allFolderMembers().contains(userId)) {
+            throw new BusinessException(WorkspaceErrorCode.ALL_FOLDER_ACCESS_UNLEAVABLE);
         }
         if (folder.isOwnedBy(userId)) {
             throw new BusinessException(WorkspaceErrorCode.FOLDER_OWNER_CANNOT_LEAVE);
@@ -251,7 +272,7 @@ public class FolderService {
 
     private static FolderNode node(Folder folder, boolean accessible, List<FolderNode> children) {
         return new FolderNode(folder.getId(), folder.getName(), folder.isDefaultFolder(), folder.getOwnerUserId(),
-                accessible, children);
+                accessible, children, folder.getColor());
     }
 
     private LocalDateTime now() {

@@ -2,12 +2,17 @@ package com.nineouting.backend.workspace;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.startsWith;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.BDDMockito.given;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.time.Duration;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
 
 class MembershipFlowTest extends ApiTestSupport {
 
@@ -23,6 +28,54 @@ class MembershipFlowTest extends ApiTestSupport {
         call(workspaceOwner, getRequest("/api/workspaces/" + workspaceId + "/folders"), null)
                 .andExpect(jsonPath("$.data[0].name").value("기본 폴더"))
                 .andExpect(jsonPath("$.data[0].isDefault").value(true));
+    }
+
+    @Test
+    void 관리자는_사용자를_일반_멤버로_넣고_이미_멤버면_그대로_둔다() throws Exception {
+        // REQ-218 admin-service가 부른다
+        Long owner = newUser();
+        Long user = newUser();
+        Long workspaceId = createWorkspace(owner);
+        String path = "/internal/admin/workspaces/" + workspaceId + "/members";
+
+        mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content("{\"userId\":%d}".formatted(user)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.added").value(true));
+        call(user, get("/api/workspaces/" + workspaceId), null).andExpect(status().isOk());
+        mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content("{\"userId\":%d}".formatted(owner)))
+                .andExpect(jsonPath("$.data.added").value(false));
+
+        // 없는 워크스페이스, 없는 사용자
+        mockMvc.perform(post("/internal/admin/workspaces/999999/members").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userId\":%d}".formatted(user)))
+                .andExpect(status().isNotFound());
+        given(userClient.findUsers(anyCollection())).willReturn(Map.of());
+        mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content("{\"userId\":%d}".formatted(newUser())))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void 소유자만_워크스페이스_이름과_설명을_바꾼다() throws Exception {
+        Long owner = newUser();
+        Long member = newUser();
+        Long workspaceId = createWorkspace(owner);
+        join(workspaceId, owner, member);
+        String path = "/api/workspaces/" + workspaceId;
+
+        call(member, patchRequest(path), "{\"name\":\"멤버가 바꾼 이름\"}").andExpect(status().isForbidden());
+        call(owner, patchRequest(path), "{\"name\":\"  \"}").andExpect(status().isBadRequest());
+        call(owner, patchRequest(path), "{\"name\":\"" + "가".repeat(51) + "\"}").andExpect(status().isBadRequest());
+        call(owner, patchRequest(path), "{\"name\":\"새 이름\",\"description\":\"" + "가".repeat(101) + "\"}")
+                .andExpect(status().isBadRequest());
+        call(owner, patchRequest(path), "{\"name\":\"  새 이름  \",\"description\":\" 팀 회의 모음 \"}")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.name").value("새 이름"))
+                .andExpect(jsonPath("$.data.description").value("팀 회의 모음"));
+        call(member, getRequest(path), null)
+                .andExpect(jsonPath("$.data.name").value("새 이름"))
+                .andExpect(jsonPath("$.data.description").value("팀 회의 모음"));
+        // 설명을 보내지 않으면 빈 설명이 된다
+        call(owner, patchRequest(path), "{\"name\":\"새 이름\"}").andExpect(jsonPath("$.data.description").value(""));
     }
 
     @Test
@@ -65,6 +118,80 @@ class MembershipFlowTest extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("INVITATION_INVALID"));
     }
 
+    @Test
+    void 소유자는_초대_대기_목록을_보고_다시_보내거나_취소한다() throws Exception {
+        Long owner = newUser();
+        Long member = newUser();
+        Long invitee = newUser();
+        Long workspaceId = createWorkspace(owner);
+        join(workspaceId, owner, member);
+        String path = "/api/workspaces/" + workspaceId + "/invitations";
+        String email = "user" + invitee + "@example.com";
+        call(owner, post(path), "{\"email\":\"" + email + "\"}").andExpect(status().isCreated());
+        String firstToken = invitationToken(email);
+
+        call(member, getRequest(path), null).andExpect(status().isForbidden());
+        Long invitationId = id(call(owner, getRequest(path), null)
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].email").value(email))
+                .andExpect(jsonPath("$.data[0].expired").value(false)), "$.data[0].invitationId");
+        // 초대 메일 속 화면에 초대한 사람 이름이 보인다 (MSG-059)
+        call(invitee, getRequest("/api/workspaces/invitations/" + firstToken), null)
+                .andExpect(jsonPath("$.data.inviterName").value("user" + owner));
+
+        // 다시 보내면 이전 링크는 못 쓰고 새 초대 하나만 남는다
+        call(owner, post(path + "/" + invitationId + "/resend"), null).andExpect(status().isOk());
+        call(invitee, getRequest("/api/workspaces/invitations/" + firstToken), null)
+                .andExpect(jsonPath("$.code").value("INVITATION_INVALID"));
+        Long resentId = id(call(owner, getRequest(path), null)
+                .andExpect(jsonPath("$.data.length()").value(1)), "$.data[0].invitationId");
+        String secondToken = invitationToken(email);
+
+        call(member, deleteRequest(path + "/" + resentId), null).andExpect(status().isForbidden());
+        call(owner, deleteRequest(path + "/" + resentId), null).andExpect(status().isOk());
+        call(owner, getRequest(path), null).andExpect(jsonPath("$.data.length()").value(0));
+        call(invitee, getRequest("/api/workspaces/invitations/" + secondToken), null)
+                .andExpect(jsonPath("$.code").value("INVITATION_INVALID"));
+        call(owner, deleteRequest(path + "/" + resentId), null).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void 초대_링크_정보에_링크를_만든_사람_이름이_보인다() throws Exception {
+        Long owner = newUser();
+        Long visitor = newUser();
+        Long workspaceId = createWorkspace(owner);
+        String token = data(call(owner, post("/api/workspaces/" + workspaceId + "/invite-link"), null), "$.data.token");
+
+        call(visitor, getRequest("/api/invites/" + token), null)
+                .andExpect(jsonPath("$.data.inviterName").value("user" + owner));
+    }
+
+    @Test
+    void 로그인_전에도_초대_첫_화면에_워크스페이스_이름과_초대한_사람이_보인다() throws Exception {
+        Long owner = newUser();
+        Long invitee = newUser();
+        Long workspaceId = createWorkspace(owner);
+        String linkToken = data(call(owner, post("/api/workspaces/" + workspaceId + "/invite-link"), null), "$.data.token");
+        call(owner, post("/api/workspaces/" + workspaceId + "/invitations"), "{\"email\":\"user%d@example.com\"}".formatted(invitee))
+                .andExpect(status().isCreated());
+        String mailToken = invitationToken("user" + invitee + "@example.com");
+
+        // 토큰 없이(로그인 전) 부른다
+        mockMvc.perform(getRequest("/api/invites/" + linkToken + "/preview"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.workspaceName").value("팀 워크스페이스"))
+                .andExpect(jsonPath("$.data.inviterName").value("user" + owner));
+        mockMvc.perform(getRequest("/api/workspaces/invitations/" + mailToken + "/preview"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.inviterName").value("user" + owner));
+        mockMvc.perform(getRequest("/api/invites/없는토큰/preview"))
+                .andExpect(jsonPath("$.code").value("INVITE_LINK_INVALID"));
+        mockMvc.perform(getRequest("/api/workspaces/invitations/없는토큰/preview"))
+                .andExpect(jsonPath("$.code").value("INVITATION_INVALID"));
+        // 미리보기 말고는 그대로 로그인이 필요하다
+        mockMvc.perform(getRequest("/api/invites/" + linkToken)).andExpect(status().isUnauthorized());
+    }
+
     /** 초대 메일 이벤트에 담긴 토큰 (메일로만 가므로 응답에는 없다). 같은 이메일이면 가장 최근 것 */
     private String invitationToken(String email) {
         return outboxEventRepository.findAll().stream()
@@ -89,9 +216,9 @@ class MembershipFlowTest extends ApiTestSupport {
         call(member, getRequest("/api/workspaces"), null).andExpect(jsonPath("$.data.length()").value(0));
         call(owner, getRequest("/api/workspaces/" + workspaceId), null).andExpect(status().is4xxClientError());
         call(member, getRequest("/api/folders/" + project), null).andExpect(status().isNotFound());
-        // 회의·회의록은 폴더 삭제와 같은 이벤트로 meeting·minutes가 지운다
-        assertThat(outboxContains("FolderDeleted",
-                "\"workspaceId\":%d,\"folderIds\":[%d,%d]".formatted(workspaceId, defaultFolder, project))).isTrue();
+        // 회의·회의록은 폴더 삭제와 같은 이벤트로 meeting·minutes가 지운다. 워크스페이스 삭제 표시로 STT 용어도 (REQ-225)
+        assertThat(outboxContains("FolderDeleted", "\"workspaceId\":%d,\"folderIds\":[%d,%d],\"workspaceDeleted\":true"
+                .formatted(workspaceId, defaultFolder, project))).isTrue();
     }
 
     @Test
@@ -234,6 +361,36 @@ class MembershipFlowTest extends ApiTestSupport {
         call(plain, deleteRequest("/api/workspaces/" + workspaceId + "/members/me"), null).andExpect(status().isOk());
 
         call(plain, getRequest("/api/workspaces/" + workspaceId), null).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void 탈퇴_전에_소유한_것을_알려_주고_소유한_것이_없을_때만_모든_워크스페이스에서_나간다() throws Exception {
+        Long workspaceOwner = newUser();
+        Long folderOwner = newUser();
+        Long workspaceId = createWorkspace(workspaceOwner);
+        Long otherWorkspaceId = createWorkspace(workspaceOwner);
+        join(workspaceId, workspaceOwner, folderOwner);
+        join(otherWorkspaceId, workspaceOwner, folderOwner);
+        Long folderId = createFolder(workspaceId, folderOwner, "기획", null);
+
+        call(workspaceOwner, getRequest("/api/workspaces/ownership/me"), null)
+                .andExpect(jsonPath("$.data.workspaces.length()").value(2));
+        call(folderOwner, getRequest("/api/workspaces/ownership/me"), null)
+                .andExpect(jsonPath("$.data.workspaces.length()").value(0))
+                .andExpect(jsonPath("$.data.folders.length()").value(1));
+        call(folderOwner, deleteRequest("/api/workspaces/memberships/me"), null)
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("WITHDRAW_OWNERSHIP_REMAINING"));
+        call(folderOwner, getRequest("/api/workspaces/" + workspaceId), null).andExpect(status().isOk());
+
+        inviteToFolder(folderId, folderOwner, workspaceOwner);
+        call(folderOwner, putRequest("/api/folders/" + folderId + "/owner"), "{\"userId\":" + workspaceOwner + "}")
+                .andExpect(status().isOk());
+        call(folderOwner, deleteRequest("/api/workspaces/memberships/me"), null).andExpect(status().isOk());
+
+        call(folderOwner, getRequest("/api/workspaces/" + workspaceId), null).andExpect(status().isForbidden());
+        call(folderOwner, getRequest("/api/workspaces/" + otherWorkspaceId), null).andExpect(status().isForbidden());
+        call(folderOwner, getRequest("/api/workspaces"), null).andExpect(jsonPath("$.data.length()").value(0));
     }
 
     @Test

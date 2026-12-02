@@ -14,13 +14,18 @@ import com.nineouting.backend.workspace.domain.FolderMember;
 import com.nineouting.backend.workspace.domain.InviteLink;
 import com.nineouting.backend.workspace.domain.JoinRequest;
 import com.nineouting.backend.workspace.domain.JoinRequestStatus;
+import com.nineouting.backend.workspace.domain.FolderRecord;
 import com.nineouting.backend.workspace.domain.Workspace;
+import com.nineouting.backend.workspace.repository.FolderRecordRepository;
 import com.nineouting.backend.workspace.domain.WorkspaceMember;
 import com.nineouting.backend.workspace.domain.WorkspaceRole;
 import com.nineouting.backend.workspace.dto.InviteInfoResponse;
+import com.nineouting.backend.workspace.dto.InvitePreviewResponse;
 import com.nineouting.backend.workspace.dto.InviteLinkResponse;
 import com.nineouting.backend.workspace.dto.JoinRequestResponse;
 import com.nineouting.backend.workspace.dto.MemberResponse;
+import com.nineouting.backend.workspace.dto.OwnershipResponse;
+import com.nineouting.backend.workspace.repository.FavoriteRepository;
 import com.nineouting.backend.workspace.dto.WorkspaceResponse;
 import com.nineouting.backend.workspace.error.WorkspaceErrorCode;
 import com.nineouting.backend.workspace.repository.FolderMemberRepository;
@@ -54,6 +59,7 @@ public class MembershipService {
     private static final String STATUS_NONE = "NONE";
 
     private final WorkspaceRepository workspaceRepository;
+    private final FolderRecordRepository folderRecordRepository;
     private final WorkspaceMemberRepository workspaceMemberRepository;
     private final InviteLinkRepository inviteLinkRepository;
     private final JoinRequestRepository joinRequestRepository;
@@ -61,7 +67,9 @@ public class MembershipService {
     private final FolderMemberRepository folderMemberRepository;
     private final FolderVisitRepository folderVisitRepository;
     private final LastWorkspaceRepository lastWorkspaceRepository;
+    private final FavoriteRepository favoriteRepository;
     private final FolderAccess folderAccess;
+    private final AccessibleFolderCache accessibleFolderCache;
     private final UserClient userClient;
     private final OutboxEventWriter outboxEventWriter;
     private final WorkspaceProperties properties;
@@ -82,7 +90,8 @@ public class MembershipService {
 
     @Transactional(readOnly = true)
     public InviteInfoResponse inviteInfo(String token, Long userId) {
-        Workspace workspace = workspaceOf(validLink(token));
+        InviteLink link = validLink(token);
+        Workspace workspace = workspaceOf(link);
         String status;
         if (workspaceMemberRepository.existsByWorkspaceIdAndUserId(workspace.getId(), userId)) {
             status = STATUS_MEMBER;
@@ -91,7 +100,16 @@ public class MembershipService {
                     .map(request -> request.getStatus().name())
                     .orElse(STATUS_NONE);
         }
-        return new InviteInfoResponse(workspace.getId(), workspace.getName(), status);
+        UserSummary inviter = userClient.findUsers(List.of(link.getCreatedBy())).get(link.getCreatedBy());
+        return new InviteInfoResponse(workspace.getId(), workspace.getName(), inviter == null ? null : inviter.name(),
+                status);
+    }
+
+    /** 로그인 전 초대 첫 화면. 만료된 링크면 INVITE_LINK_INVALID */
+    public InvitePreviewResponse invitePreview(String token) {
+        InviteLink link = validLink(token);
+        UserSummary inviter = userClient.findUsers(List.of(link.getCreatedBy())).get(link.getCreatedBy());
+        return new InvitePreviewResponse(workspaceOf(link).getName(), inviter == null ? null : inviter.name());
     }
 
     /**
@@ -105,6 +123,23 @@ public class MembershipService {
                 .orElseGet(() -> workspaceMemberRepository.save(
                         new WorkspaceMember(workspace.getId(), userId, WorkspaceRole.MEMBER, now())));
         return new WorkspaceResponse(workspace.getId(), workspace.getName(), member.getRole(), false);
+    }
+
+    /**
+     * REQ-218 관리자 빠른 작업: 사용자를 일반 멤버로 넣는다 (초대 링크로 들어온 것과 같다).
+     * 없는 워크스페이스나 사용자면 NOT_FOUND. 이미 멤버면 그대로 두고 false
+     */
+    @Transactional
+    public boolean addByAdmin(Long workspaceId, Long userId) {
+        workspaceOf(workspaceId);
+        if (userClient.findUsers(List.of(userId)).get(userId) == null) {
+            throw new BusinessException(CommonErrorCode.NOT_FOUND, "사용자를 찾을 수 없습니다");
+        }
+        if (workspaceMemberRepository.existsByWorkspaceIdAndUserId(workspaceId, userId)) {
+            return false;
+        }
+        workspaceMemberRepository.save(new WorkspaceMember(workspaceId, userId, WorkspaceRole.MEMBER, now()));
+        return true;
     }
 
     /** REQ-016 (레거시). 소유자에게 알림 이벤트를 보낸다. 거절된 뒤에는 다시 요청할 수 있다. */
@@ -158,7 +193,8 @@ public class MembershipService {
     }
 
     /** REQ-033. 멤버 누구나 본다 (관리는 소유자만, 2026-10-26 결정). */
-    @Transactional(readOnly = true)
+    // 트랜잭션을 두지 않는다. 조회마다 연결을 잡았다 바로 돌려줘서, 다른 서비스를 기다리는 동안 연결을 쥐지 않는다
+    // (NOT_SUPPORTED는 첫 조회의 연결을 메서드 끝까지 쥔다. 2026-11-26 부하 시험, RemoteCallConnectionTest)
     public List<MemberResponse> members(Long workspaceId, Long userId) {
         folderAccess.requireMember(workspaceId, userId);
         List<WorkspaceMember> members = workspaceMemberRepository.findByWorkspaceIdOrderByJoinedAtAsc(workspaceId);
@@ -176,6 +212,8 @@ public class MembershipService {
     public void changeFolderAccess(Long workspaceId, Long ownerUserId, Long targetUserId, FolderAccessScope scope) {
         folderAccess.requireWorkspaceOwner(workspaceId, ownerUserId);
         folderAccess.requireMember(workspaceId, targetUserId).changeFolderAccess(scope);
+        // REQ-198 워크스페이스 시작하기: 폴더 권한 정하기를 마친 것으로 둔다
+        workspaceRepository.findById(workspaceId).ifPresent(Workspace::markFolderAccessConfigured);
     }
 
     /** REQ-036 내보내기. 내보낸 사람이 가진 폴더는 자동으로 양도한다. */
@@ -188,6 +226,7 @@ public class MembershipService {
         WorkspaceMember target = workspaceMemberRepository.findByWorkspaceIdAndUserId(workspaceId, targetUserId)
                 .orElseThrow(() -> new BusinessException(CommonErrorCode.NOT_FOUND));
         transferOwnedFolders(workspaceId, targetUserId, ownerUserId);
+        transferTrashedFolders(workspaceId, targetUserId, ownerUserId);
         leaveWorkspace(target);
     }
 
@@ -204,7 +243,7 @@ public class MembershipService {
         target.changeRole(WorkspaceRole.OWNER);
     }
 
-    /** REQ-032. 소유자는 양도한 뒤에, 폴더 소유자는 폴더를 양도한 뒤에 나갈 수 있다. */
+    /** REQ-032. 소유자는 양도한 뒤에, 폴더 소유자는 폴더를 양도한 뒤에 나갈 수 있다 (쓰레기통 폴더는 자동으로 넘긴다). */
     @Transactional
     public void leave(Long workspaceId, Long userId) {
         WorkspaceMember member = folderAccess.requireMember(workspaceId, userId);
@@ -214,7 +253,57 @@ public class MembershipService {
         if (!folderRepository.findByWorkspaceIdAndOwnerUserId(workspaceId, userId).isEmpty()) {
             throw new BusinessException(WorkspaceErrorCode.FOLDER_OWNERSHIP_REMAINING);
         }
+        transferTrashedFolders(workspaceId, userId, ownerOf(workspaceId).getUserId());
         leaveWorkspace(member);
+    }
+
+    /** REQ-207 탈퇴 전 확인: 내가 소유한 워크스페이스와 폴더 (소유권을 넘겨야 탈퇴할 수 있다) */
+    @Transactional(readOnly = true)
+    public OwnershipResponse ownership(Long userId) {
+        List<String> workspaces = new java.util.ArrayList<>();
+        List<String> folders = new java.util.ArrayList<>();
+        for (WorkspaceMember member : workspaceMemberRepository.findByUserId(userId)) {
+            Workspace workspace = workspaceOf(member.getWorkspaceId());
+            if (member.isOwner()) {
+                workspaces.add(workspace.getName());
+            }
+            for (Folder folder : folderRepository.findByWorkspaceIdAndOwnerUserId(workspace.getId(), userId)) {
+                folders.add(workspace.getName() + " / " + folder.getName());
+            }
+        }
+        return new OwnershipResponse(workspaces, folders);
+    }
+
+    /**
+     * REQ-207 탈퇴: 모든 워크스페이스에서 나가고 즐겨찾기를 지운다. 소유한 것이 남아 있으면 아무것도 바꾸지 않고 거절한다.
+     * 쓰레기통 폴더는 나가기(REQ-032)처럼 자동으로 넘긴다
+     */
+    @Transactional
+    public void leaveAll(Long userId) {
+        if (!ownership(userId).ownsNothing()) {
+            throw new BusinessException(WorkspaceErrorCode.WITHDRAW_OWNERSHIP_REMAINING);
+        }
+        for (WorkspaceMember member : workspaceMemberRepository.findByUserId(userId)) {
+            transferTrashedFolders(member.getWorkspaceId(), userId, ownerOf(member.getWorkspaceId()).getUserId());
+            leaveWorkspace(member);
+        }
+        favoriteRepository.deleteAll(favoriteRepository.findByUserIdOrderByCreatedAtAsc(userId));
+    }
+
+    /**
+     * 떠나는 사람이 가진 쓰레기통 폴더도 넘긴다. 그러지 않으면 복구했을 때 워크스페이스에 없는 사람이 소유자로 남는다 (2026-11-17).
+     * 넘길 사람은 살아 있는 폴더와 같다: 가장 먼저 초대된 폴더 멤버, 없으면 워크스페이스 소유자
+     */
+    private void transferTrashedFolders(Long workspaceId, Long leavingUserId, Long ownerUserId) {
+        for (Long folderId : folderRecordRepository.findTrashedIdsOwnedBy(workspaceId, leavingUserId)) {
+            Optional<FolderMember> next = folderMemberRepository.findByFolderIdOrderByInvitedAtAscIdAsc(folderId).stream()
+                    .filter(member -> !member.getUserId().equals(leavingUserId))
+                    .findFirst();
+            Long newOwner = next.map(FolderMember::getUserId).orElse(ownerUserId);
+            folderMemberRepository.findByFolderIdAndUserId(folderId, newOwner).ifPresent(folderMemberRepository::delete);
+            folderRecordRepository.changeOwner(folderId, newOwner);
+            accessibleFolderCache.changed();  // 일괄 수정은 엔티티 리스너를 거치지 않는다
+        }
     }
 
     /**
@@ -235,7 +324,8 @@ public class MembershipService {
     private void leaveWorkspace(WorkspaceMember member) {
         Long workspaceId = member.getWorkspaceId();
         Long userId = member.getUserId();
-        List<Long> folderIds = folderRepository.findByWorkspaceId(workspaceId).stream().map(Folder::getId).toList();
+        // 쓰레기통 폴더의 멤버 기록도 지운다 (복구했을 때 떠난 사람이 멤버로 남지 않게, 2026-11-17)
+        List<Long> folderIds = folderRecordRepository.findByWorkspaceId(workspaceId).stream().map(FolderRecord::getId).toList();
         if (!folderIds.isEmpty()) {
             folderMemberRepository.deleteByFolderIdInAndUserId(folderIds, userId);
             folderVisitRepository.deleteByFolderIdInAndUserId(folderIds, userId);
