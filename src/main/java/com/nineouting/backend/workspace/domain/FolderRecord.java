@@ -35,6 +35,13 @@ public class FolderRecord {
     @Column(nullable = false, length = 50)
     private String name;
 
+    @Column(name = "owner_user_id", insertable = false, updatable = false)
+    private Long ownerUserId;
+
+    /** REQ-202 프로젝트 색 (0~7). 사이드 바에 남겨 두는 삭제된 폴더에 쓴다 */
+    @Column(insertable = false, updatable = false)
+    private int color;
+
     @Column(name = "deleted_at")
     private LocalDateTime deletedAt;
 
