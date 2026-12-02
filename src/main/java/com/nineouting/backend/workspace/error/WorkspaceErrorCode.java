@@ -31,7 +31,10 @@ public enum WorkspaceErrorCode implements ErrorCode {
     DEFAULT_FOLDER_UNLEAVABLE(HttpStatus.BAD_REQUEST, "기본 폴더에서는 나갈 수 없습니다"),
     ALL_FOLDER_ACCESS_UNLEAVABLE(HttpStatus.BAD_REQUEST, "모든 폴더에 들어갈 수 있는 멤버는 폴더에서 나갈 수 없습니다"),
     ALREADY_FOLDER_MEMBER(HttpStatus.CONFLICT, "이미 폴더 멤버입니다"),
-    TRASH_FORBIDDEN(HttpStatus.FORBIDDEN, "지운 사람이나 워크스페이스 소유자만 할 수 있습니다");
+    TRASH_FORBIDDEN(HttpStatus.FORBIDDEN, "지운 사람이나 워크스페이스 소유자만 할 수 있습니다"),
+    /** REQ-206 MSG-148 삭제된 폴더 링크. 복구할 수 있는 사람(지운 사람, 워크스페이스 소유자)이면 RESTORABLE */
+    FOLDER_DELETED(HttpStatus.NOT_FOUND, "삭제된 폴더예요"),
+    FOLDER_DELETED_RESTORABLE(HttpStatus.NOT_FOUND, "삭제된 폴더예요. 삭제 목록에서 3개월 동안 복구할 수 있어요");
 
     private final HttpStatus status;
     private final String message;
