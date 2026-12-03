@@ -166,6 +166,47 @@ class MembershipFlowTest extends ApiTestSupport {
                 .andExpect(jsonPath("$.data.inviterName").value("user" + owner));
     }
 
+    /** SCRUM-480 참여 확인 창의 "멤버 N명 · 프로젝트 폴더 N개"와 멤버 사진 */
+    @Test
+    void 초대_정보에_멤버_수_폴더_수_먼저_들어온_멤버_4명이_보인다() throws Exception {
+        Long owner = newUser();
+        Long workspaceId = createWorkspace(owner);
+        Long[] members = new Long[5];
+        for (int i = 0; i < members.length; i++) {
+            // 들어온 순서가 같은 시각으로 겹치지 않게 한다
+            clock.advance(Duration.ofSeconds(1));
+            members[i] = newUser();
+            join(workspaceId, owner, members[i]);
+        }
+        // 기본 폴더 + 2개 만들고 1개 삭제 → 2개
+        createFolder(workspaceId, owner, "기획", null);
+        Long removed = createFolder(workspaceId, owner, "지울 폴더", null);
+        call(owner, deleteRequest("/api/folders/" + removed), null).andExpect(status().isOk());
+
+        Long visitor = newUser();
+        String linkToken = data(call(owner, post("/api/workspaces/" + workspaceId + "/invite-link"), null), "$.data.token");
+        call(visitor, getRequest("/api/invites/" + linkToken), null)
+                .andExpect(jsonPath("$.data.memberCount").value(6))
+                .andExpect(jsonPath("$.data.folderCount").value(2))
+                .andExpect(jsonPath("$.data.memberPreviews.length()").value(4))
+                .andExpect(jsonPath("$.data.memberPreviews[0].userId").value(owner))
+                .andExpect(jsonPath("$.data.memberPreviews[0].name").value("user" + owner))
+                .andExpect(jsonPath("$.data.memberPreviews[3].userId").value(members[2]));
+
+        Long invitee = newUser();
+        call(owner, post("/api/workspaces/" + workspaceId + "/invitations"), "{\"email\":\"user%d@example.com\"}".formatted(invitee))
+                .andExpect(status().isCreated());
+        String mailToken = invitationToken("user" + invitee + "@example.com");
+        call(invitee, getRequest("/api/workspaces/invitations/" + mailToken), null)
+                .andExpect(jsonPath("$.data.memberCount").value(6))
+                .andExpect(jsonPath("$.data.folderCount").value(2))
+                .andExpect(jsonPath("$.data.memberPreviews.length()").value(4));
+
+        // 로그인 전 미리보기에는 넣지 않는다 (멤버 이름·사진)
+        mockMvc.perform(getRequest("/api/invites/" + linkToken + "/preview"))
+                .andExpect(jsonPath("$.data.memberPreviews").doesNotExist());
+    }
+
     @Test
     void 로그인_전에도_초대_첫_화면에_워크스페이스_이름과_초대한_사람이_보인다() throws Exception {
         Long owner = newUser();
