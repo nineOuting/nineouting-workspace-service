@@ -47,6 +47,7 @@ public class EmailInvitationService {
     private final WorkspaceMemberRepository workspaceMemberRepository;
     private final FolderAccess folderAccess;
     private final UserClient userClient;
+    private final InviteSummaryService inviteSummaryService;
     private final OutboxEventWriter outboxEventWriter;
     private final WorkspaceProperties properties;
     private final Clock clock;
@@ -105,7 +106,8 @@ public class EmailInvitationService {
         Workspace workspace = workspaceOf(invitation);
         return new EmailInvitationInfoResponse(workspace.getId(), workspace.getName(), invitation.getEmail(),
                 inviterName(invitation.getInvitedBy()), emailMatches(invitation, userId),
-                workspaceMemberRepository.existsByWorkspaceIdAndUserId(workspace.getId(), userId));
+                workspaceMemberRepository.existsByWorkspaceIdAndUserId(workspace.getId(), userId),
+                inviteSummaryService.summarize(workspace.getId()));
     }
 
     /** 로그인 전 초대 첫 화면. 쓸 수 없는 초대면 info와 같은 INVITATION_INVALID */

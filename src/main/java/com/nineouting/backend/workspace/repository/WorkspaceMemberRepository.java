@@ -14,6 +14,9 @@ public interface WorkspaceMemberRepository extends JpaRepository<WorkspaceMember
 
     List<WorkspaceMember> findByWorkspaceIdOrderByJoinedAtAsc(Long workspaceId);
 
+    /** SCRUM-480 초대 참여 확인 창의 멤버 사진 (InviteSummaryService.PREVIEW_SIZE와 같은 4명) */
+    List<WorkspaceMember> findTop4ByWorkspaceIdOrderByJoinedAtAsc(Long workspaceId);
+
     List<WorkspaceMember> findByUserId(Long userId);
 
     Optional<WorkspaceMember> findByWorkspaceIdAndRole(Long workspaceId, WorkspaceRole role);
