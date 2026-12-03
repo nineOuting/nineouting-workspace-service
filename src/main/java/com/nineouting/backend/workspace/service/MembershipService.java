@@ -68,6 +68,7 @@ public class MembershipService {
     private final FolderVisitRepository folderVisitRepository;
     private final LastWorkspaceRepository lastWorkspaceRepository;
     private final FavoriteRepository favoriteRepository;
+    private final InviteSummaryService inviteSummaryService;
     private final FolderAccess folderAccess;
     private final AccessibleFolderCache accessibleFolderCache;
     private final UserClient userClient;
@@ -102,7 +103,7 @@ public class MembershipService {
         }
         UserSummary inviter = userClient.findUsers(List.of(link.getCreatedBy())).get(link.getCreatedBy());
         return new InviteInfoResponse(workspace.getId(), workspace.getName(), inviter == null ? null : inviter.name(),
-                status);
+                status, inviteSummaryService.summarize(workspace.getId()));
     }
 
     /** 로그인 전 초대 첫 화면. 만료된 링크면 INVITE_LINK_INVALID */
